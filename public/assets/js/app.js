@@ -14,6 +14,14 @@
       return refreshCsrf().then(() => send());
     });
   };
+  function showDialog(id) {
+    const dialog = document.getElementById(id);
+    if (dialog && !dialog.open) dialog.showModal();
+  }
+  function closeDialog(id) {
+    const dialog = document.getElementById(id);
+    if (dialog?.open) dialog.close();
+  }
   const esc = (v) => $('<div>').text(v == null ? '' : String(v)).html();
   const toast = (message) => { $('#toast').text(message).addClass('show'); clearTimeout(toast.timer); toast.timer = setTimeout(() => $('#toast').removeClass('show'), 5000); };
   function updateVaultStatus() {
@@ -63,6 +71,7 @@
     state.pending = result;
     state.recoveryMode = false;
     $('#unlock-title').text(setup ? 'Set up your vault' : 'Unlock your vault');
+    $('#secret-label').text('Master Password');
     updateVaultStatus();
     $('#unlock-status').text(setup ? 'Account sign-in successful. Create a separate Master Password to set up your vault.' : 'Account sign-in successful. Enter your Master Password to unlock your vault.');
     $('#unlock-copy').text(setup ? 'Create a strong Master Password. It is never sent to the server and cannot be reset by KeyNest.' : 'Your Master Password is processed only in this browser.');
@@ -70,14 +79,14 @@
     $('#recovery-setup').toggle(setup); $('#unlock-form button[type=submit]').text(setup ? 'Set up vault' : 'Unlock vault');
     $('#unlock-form [name=master_password]').attr('autocomplete', setup ? 'new-password' : 'current-password').attr('placeholder', setup ? 'At least 12 characters' : 'Master Password');
     $('#unlock-error').text('');
-    $('#unlock-dialog').attr('data-setup', setup ? '1' : '0').prop('open', true);
+    $('#unlock-dialog').attr('data-setup', setup ? '1' : '0'); showDialog('unlock-dialog');
     if (!setup) {
       if (!$('#use-recovery').length) $('<button id="use-recovery" class="text-button" type="button">Use recovery key instead</button>').insertBefore('#unlock-error');
     } else $('#use-recovery').remove();
   }
   function showRecoverySecret(secret) {
-    $('#recovery-key-value').text(secret); $('#recovery-key-dialog').prop('open', true);
-    $('#ack-recovery').off('click').on('click', function () { $('#recovery-key-value').empty(); $('#recovery-key-dialog').prop('open', false); $('#unlock-dialog').prop('open', false); state.key = state.newKey; state.newKey = null; state.items = []; render(); });
+    $('#recovery-key-value').text(secret); showDialog('recovery-key-dialog');
+    $('#ack-recovery').off('click').on('click', function () { $('#recovery-key-value').empty(); closeDialog('recovery-key-dialog'); closeDialog('unlock-dialog'); state.key = state.newKey; state.newKey = null; state.items = []; render(); });
     $('#download-recovery').off('click').on('click', function () { const blob = new Blob([`KeyNest Recovery Key\n\n${secret}\n\nKeep this secret offline. Anyone who has it may unlock your vault.\n`], { type: 'text/plain' }); downloadBlob(blob, 'keynest-recovery-key.txt'); });
   }
   function downloadBlob(blob, name) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); }
@@ -115,10 +124,10 @@
         await api('recovery-save', made.recoveryPayload);
         state.vault = { vault_id: made.vaultId }; state.newKey = made.dek;
         state.pending = await api('vault');
-        f.reset(); $('#unlock-dialog').prop('open', false); showRecoverySecret(made.recoveryKey);
+        f.reset(); closeDialog('unlock-dialog'); showRecoverySecret(made.recoveryKey);
       } else {
         state.key = state.recoveryMode ? await C.unlockRecovery(state.user.id, state.vault.vault_id, state.pending.recovery, secret) : await C.unlockVault(state.user.id, state.vault, secret);
-        f.reset(); $('#unlock-dialog').prop('open', false); await decryptItems(state.pending.items); render();
+        f.reset(); closeDialog('unlock-dialog'); await decryptItems(state.pending.items); render();
       }
     } catch (x) { $('#unlock-error').text(setup ? 'Vault setup failed. Check the browser crypto support and try again.' : 'That key did not unlock this vault.'); }
     finally { submit.prop('disabled', false).text(setup ? 'Set up vault' : (state.recoveryMode ? 'Unlock with recovery key' : 'Unlock vault')); }
@@ -128,8 +137,11 @@
     state.recoveryMode = !state.recoveryMode;
     $('#unlock-title').text(state.recoveryMode ? 'Use recovery key' : 'Unlock your vault');
     $('#unlock-copy').text(state.recoveryMode ? 'Paste the recovery key you saved during vault setup.' : 'Your Master Password is processed only in this browser.');
+    $('#secret-label').text(state.recoveryMode ? 'Recovery key' : 'Master Password');
+    $('#unlock-status').text(state.recoveryMode ? 'Your vault is encrypted locally. Enter the recovery key you saved during setup.' : 'Enter your Master Password. It is processed only in this browser.');
     $('#unlock-form [name=master_password]').attr('placeholder', state.recoveryMode ? 'Recovery key' : 'Master Password');
-    $('#unlock-form button[type=submit]').text(state.recoveryMode ? 'Unlock with recovery key' : 'Unlock vault'); $('#unlock-error').text('');
+    $('#unlock-form button[type=submit]').text(state.recoveryMode ? 'Unlock with recovery key' : 'Unlock vault');
+    $('#use-recovery').text(state.recoveryMode ? 'Use Master Password instead' : 'Use recovery key instead'); $('#unlock-error').text('');
   });
 
   async function decryptItems(rows) {
@@ -160,14 +172,14 @@
     state.copyTimer = setTimeout(() => { if (state.copyValue === value) { state.copyValue = null; clearClipboardIfMatching(value); } }, 30000);
   }
   function clearVaultUi() {
-    $('#item-dialog,#note-dialog,#unlock-dialog,#recovery-key-dialog').prop('open', false);
+    ['item-dialog','note-dialog','unlock-dialog','recovery-key-dialog'].forEach(closeDialog);
     $('#item-form,#note-form').each(function(){ this.reset(); });
     $('#unlock-form').each(function(){ this.reset(); });
     $('#login-form [name="password"]').val('');
     $('#content').empty(); $('#generated-value').val(''); $('#recovery-key-value').empty(); state.newKey = null;
     clearTimeout(state.copyTimer); const copied = state.copyValue; state.copyValue = null; clearClipboardIfMatching(copied);
   }
-  function lockVault(message) { state.key = null; state.items = []; state.pending = null; clearVaultUi(); $('#unlock-dialog').prop('open', false); if (state.user) loadVault().catch(() => showAuth('login')); if (message) toast(message); }
+  function lockVault(message) { state.key = null; state.items = []; state.pending = null; clearVaultUi(); closeDialog('unlock-dialog'); if (state.user) loadVault().catch(() => showAuth('login')); if (message) toast(message); }
   $('#lock-button').on('click', () => lockVault('Vault locked.'));
   $('#logout-button').on('click', async () => { try { await api('logout', {}); } finally { state.key = null; state.items = []; state.pending = null; state.user = null; clearVaultUi(); showAuth('login'); } });
   let idleTimer; const resetIdle = () => { clearTimeout(idleTimer); if (state.key) idleTimer = setTimeout(() => lockVault('Vault locked after inactivity.'), 5 * 60 * 1000); };
@@ -218,10 +230,10 @@
   function passwordListMarkup(records){return `<div class="password-table-wrap"><table class="password-table"><thead><tr><th>Service</th><th>Login ID</th><th>Password</th><th>Category</th><th>Actions</th></tr></thead><tbody>${records.map(x=>{const d=x.data;return `<tr class="password-row" data-id="${esc(x.id)}"><td><div class="password-service"><strong>${esc(d.title||'Untitled')}</strong><small>${esc(d.url||'')}</small></div></td><td>${esc(d.username||'—')}</td><td><div class="password-cell"><span class="password-display" aria-label="Password hidden">••••••••</span><button type="button" class="password-table-button reveal-password" aria-pressed="false">Show</button><button type="button" class="password-table-button copy-password" title="Copy password">Copy</button></div></td><td><span class="item-category">${esc(d.category||'Personal')}</span></td><td><div class="password-actions"><button type="button" class="icon-button toggle-favorite" title="Favorite">${d.favorite?'★':'☆'}</button><button type="button" class="icon-button edit-record" title="Edit">✎</button><button type="button" class="icon-button delete-record danger" title="Delete">×</button></div></td></tr>`;}).join('')}</tbody></table></div>`;}
   function itemMarkup(x,isNote){const d=x.data;return `<article class="item-card" data-id="${esc(x.id)}"><div class="item-icon">${isNote?'▧':esc((d.title||'?').slice(0,1).toUpperCase())}</div><div class="item-main"><b>${esc(d.title)}</b><small>${esc(isNote?(d.body||'').slice(0,75):(d.username||d.url||'Private login'))}</small></div>${!isNote?`<span class="item-category">${esc(d.category||'Other')}</span><button class="icon-button toggle-favorite" title="Favorite">${d.favorite?'★':'☆'}</button><button class="icon-button copy-password" title="Copy password">⧉</button>`:''}<button class="icon-button edit-record" title="Edit">✎</button><button class="icon-button delete-record danger" title="Delete">×</button></article>`;}
   function applyFilter(){const q=($('#record-search').val()||'').toLowerCase(),cat=$('#category-filter').val();$('#record-list [data-id]').each(function(){const row=state.items.find(x=>x.id===$(this).data('id'));const d=row?.data||{};$(this).toggle((!q||JSON.stringify(d).toLowerCase().includes(q))&&(!cat||d.category===cat));});}
-  function openRecordForm(kind,row){const isNote=kind==='note';if(isNote){const f=$('#note-form')[0];f.reset();f.item_id.value=row?.id||'';f.title.value=row?.data.title||'';f.body.value=row?.data.body||'';$('#note-dialog-title').text(row?'Edit secure note':'New secure note');$('#note-dialog').prop('open',true);}else{const f=$('#item-form')[0];f.reset();f.item_id.value=row?.id||'';f.kind.value='login';for(const k of ['title','category','url','username','password','notes','recovery_url','recovery_email','recovery_phone','recovery_codes'])if(row?.data[k]!=null)f[k].value=row.data[k];$('#dialog-title').text(row?'Edit login':'Add login');$('#item-dialog').prop('open',true);}}
-  $('#item-form').on('submit',async function(e){e.preventDefault();const f=this;const data={kind:'login',title:f.title.value.trim(),category:f.category.value,url:f.url.value.trim(),username:f.username.value.trim(),password:f.password.value,notes:f.notes.value.trim(),recovery_url:f.recovery_url.value.trim(),recovery_email:f.recovery_email.value.trim(),recovery_phone:f.recovery_phone.value.trim(),recovery_codes:f.recovery_codes.value.trim(),favorite:state.items.find(x=>x.id===f.item_id.value)?.data.favorite||false,updated:new Date().toISOString()};try{await saveItem({...data,id:f.item_id.value||undefined});$('#item-dialog').prop('open',false);toast('Item saved encrypted.');}catch(x){toast(errText(x));}});
-  $('#note-form').on('submit',async function(e){e.preventDefault();const f=this;const data={kind:'note',title:f.title.value.trim(),body:f.body.value,updated:new Date().toISOString()};try{await saveItem({...data,id:f.item_id.value||undefined});$('#note-dialog').prop('open',false);toast('Note saved encrypted.');}catch(x){toast(errText(x));}});
-  $('[data-close]').on('click',function(){$(`#${$(this).data('close')}`).prop('open',false);});
+  function openRecordForm(kind,row){const isNote=kind==='note';if(isNote){const f=$('#note-form')[0];f.reset();f.item_id.value=row?.id||'';f.title.value=row?.data.title||'';f.body.value=row?.data.body||'';$('#note-dialog-title').text(row?'Edit secure note':'New secure note');showDialog('note-dialog');}else{const f=$('#item-form')[0];f.reset();f.item_id.value=row?.id||'';f.kind.value='login';for(const k of ['title','category','url','username','password','notes','recovery_url','recovery_email','recovery_phone','recovery_codes'])if(row?.data[k]!=null)f[k].value=row.data[k];$('#dialog-title').text(row?'Edit login':'Add login');showDialog('item-dialog');}}
+  $('#item-form').on('submit',async function(e){e.preventDefault();const f=this;const data={kind:'login',title:f.title.value.trim(),category:f.category.value,url:f.url.value.trim(),username:f.username.value.trim(),password:f.password.value,notes:f.notes.value.trim(),recovery_url:f.recovery_url.value.trim(),recovery_email:f.recovery_email.value.trim(),recovery_phone:f.recovery_phone.value.trim(),recovery_codes:f.recovery_codes.value.trim(),favorite:state.items.find(x=>x.id===f.item_id.value)?.data.favorite||false,updated:new Date().toISOString()};try{await saveItem({...data,id:f.item_id.value||undefined});closeDialog('item-dialog');toast('Item saved encrypted.');}catch(x){toast(errText(x));}});
+  $('#note-form').on('submit',async function(e){e.preventDefault();const f=this;const data={kind:'note',title:f.title.value.trim(),body:f.body.value,updated:new Date().toISOString()};try{await saveItem({...data,id:f.item_id.value||undefined});closeDialog('note-dialog');toast('Note saved encrypted.');}catch(x){toast(errText(x));}});
+  $('[data-close]').on('click',function(){closeDialog($(this).data('close'));});
   $(document).on('click','.reveal-field',function(){const input=$(this).siblings('input');const show=input.attr('type')==='password';input.attr('type',show?'text':'password');$(this).text(show?'Hide':'Show');});
 
   function renderGenerator(){ $('#content').html(`${pageHead('Password generator','Create a unique password using your browser’s cryptographic random generator.')}<div class="generator-layout"><section class="panel"><h3>Your new password</h3><p class="muted">Generated locally. It is not sent to the server until you save it.</p><div class="generated-password"><input id="generated-value" readonly><button class="button secondary copy-button" id="generate-copy">Copy</button></div><div class="range-line"><span class="muted" style="margin:0">Length</span><input id="gen-length" type="range" min="8" max="64" value="20"><span class="range-value" id="gen-length-value">20</span></div><div class="check-grid"><label class="check-option"><input type="checkbox" id="gen-upper" checked> Uppercase (A–Z)</label><label class="check-option"><input type="checkbox" id="gen-lower" checked> Lowercase (a–z)</label><label class="check-option"><input type="checkbox" id="gen-number" checked> Numbers (0–9)</label><label class="check-option"><input type="checkbox" id="gen-symbol" checked> Symbols (!@#…)</label></div><div class="modal-actions"><button class="button secondary" id="generate-again">Generate again</button><button class="button primary" id="save-generated" ${state.key ? '' : 'disabled'}>Save to vault</button></div>${state.key ? '' : '<p class="form-hint">Unlock your vault to save this password.</p>'}</section><aside class="panel"><h3>Good password habits</h3><p class="muted">Use a different password for every account. A longer password is harder to guess.</p><div class="warning-callout">KeyNest checks strength locally. It does not send passwords to a breach checking service.</div></aside></div>`); const gen=()=>{const sets=[];if($('#gen-upper').prop('checked'))sets.push('ABCDEFGHJKLMNPQRSTUVWXYZ');if($('#gen-lower').prop('checked'))sets.push('abcdefghijkmnopqrstuvwxyz');if($('#gen-number').prop('checked'))sets.push('23456789');if($('#gen-symbol').prop('checked'))sets.push('!@#$%^&*()-_=+[]{}:,.?');if(!sets.length){toast('Choose at least one character set.');return;}const len=+$('#gen-length').val(),all=sets.join(''),out=[];for(const s of sets)out.push(s[randomIndex(s.length)]);while(out.length<len)out.push(all[randomIndex(all.length)]);for(let i=out.length-1;i>0;i--){const j=randomIndex(i+1);[out[i],out[j]]=[out[j],out[i]];}$('#generated-value').val(out.join(''));};const randomIndex=max=>{const limit=Math.floor(0x100000000/max)*max,a=new Uint32Array(1);do{crypto.getRandomValues(a);}while(a[0]>=limit);return a[0]%max;};$('#generate-again,#gen-upper,#gen-lower,#gen-number,#gen-symbol').on('click change',gen);$('#gen-length').on('input',function(){$('#gen-length-value').text(this.value);gen();});$('#generate-copy').on('click',async()=>{try{const password=$('#generated-value').val();await navigator.clipboard.writeText(password);scheduleClipboardClear(password);toast('Copied. Clipboard clears in 30 seconds when supported.');}catch(e){toast('Clipboard access is unavailable.');}});$('#save-generated').on('click',()=>{const p=$('#generated-value').val();state.view='vault';$('.nav-item').removeClass('active').filter('[data-view="vault"]').addClass('active');render();openRecordForm('login');$('#item-form [name=password]').val(p);});gen(); }
