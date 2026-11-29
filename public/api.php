@@ -5,7 +5,7 @@ require dirname(__DIR__) . '/app/bootstrap.php';
 $action = (string)($_GET['action'] ?? '');
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $allowedMethods = [
-    'csrf' => ['GET'], 'register' => ['POST'], 'verify-email' => ['POST'], 'login' => ['POST'],
+    'csrf' => ['GET'], 'register' => ['POST'], 'verify-email' => ['POST'], 'resend-verification' => ['POST'], 'login' => ['POST'],
     'logout' => ['POST'], 'me' => ['GET'], 'forgot-account-password' => ['POST'],
     'reset-account-password' => ['POST'], 'vault' => ['GET', 'POST'], 'item-save' => ['POST'],
     'item-delete' => ['POST'], 'recovery-save' => ['POST'], 'recovery-revoke' => ['POST'],
@@ -42,7 +42,31 @@ try {
                 $pdo->commit();
             } catch (PDOException $e) {
                 if ($pdo->inTransaction()) $pdo->rollBack();
-                if ((string)$e->getCode() === '23000') json_response(['ok' => false, 'error' => 'Unable to create this account. Check the details or sign in.'], 409);
+                if ((string)$e->getCode() === '23000') {
+                    $existingStmt = $pdo->prepare('SELECT user_id,email,email_verified_at FROM users WHERE email_normalized=? LIMIT 1');
+                    $existingStmt->execute([$emailNorm]);
+                    $existing = $existingStmt->fetch();
+                    if ($existing) {
+                        if (!$existing['email_verified_at']) {
+                            $token = bin2hex(random_bytes(32));
+                            $pdo->prepare('UPDATE email_verification_tokens SET used_at=UTC_TIMESTAMP() WHERE user_id=? AND used_at IS NULL')->execute([$existing['user_id']]);
+                            $pdo->prepare('INSERT INTO email_verification_tokens (user_id,token_hash,expires_at) VALUES (?,?,DATE_ADD(UTC_TIMESTAMP(),INTERVAL 30 MINUTE))')->execute([$existing['user_id'], hash('sha256', $token)]);
+                            $url = $config['app_url'] . '/verify.html#token=' . rawurlencode($token);
+                            if ($config['app_env'] === 'development' && $config['dev_show_tokens']) {
+                                json_response(['ok'=>true,'message'=>'An account already exists and still needs verification. Use this fresh local link to continue.','development_verification_link'=>$url]);
+                            }
+                            if (!send_token_email($existing['email'], 'Verify your KeyNest account', $url)) {
+                                json_response(['ok'=>false,'code'=>'email_delivery_failed','error'=>'The account still needs verification, but KeyNest could not send the email. Check the SMTP settings in app/config/local.php, then request a fresh verification link.'], 503);
+                            }
+                            json_response(['ok'=>true,'message'=>'If this account needs verification, a fresh link has been sent. Otherwise, sign in or reset account access.']);
+                        }
+                        if ($config['app_env'] === 'development') {
+                            json_response(['ok'=>false,'code'=>'account_exists','error'=>'An account with this email already exists. Sign in, or reset the account password if needed.'], 409);
+                        }
+                        json_response(['ok'=>true,'message'=>'If this account needs verification, a fresh link has been sent. Otherwise, sign in or reset account access.']);
+                    }
+                    throw $e;
+                }
                 throw $e;
             }
             $url = $config['app_url'] . '/verify.html#token=' . rawurlencode($token);
@@ -51,7 +75,10 @@ try {
                 $result['message'] = 'Account created. Open the local development verification link to continue.';
                 $result['development_verification_link'] = $url;
             } else {
-                send_token_email($email, 'Verify your KeyNest account', $url);
+                if (!send_token_email($email, 'Verify your KeyNest account', $url)) {
+                    event_log($uid, 'registration_created');
+                    json_response(['ok'=>false,'code'=>'email_delivery_failed','error'=>'Your account was created, but KeyNest could not send the verification email. Check the SMTP settings in app/config/local.php, then request a fresh verification link.'], 503);
+                }
             }
             event_log($uid, 'registration_created');
             json_response($result, 201);
@@ -67,6 +94,29 @@ try {
             $pdo->prepare('UPDATE users SET email_verified_at=UTC_TIMESTAMP() WHERE user_id=?')->execute([$row['user_id']]);
             $pdo->commit(); event_log((int)$row['user_id'],'email_verified');
             json_response(['ok'=>true,'message'=>'Email verified. You can sign in now.']);
+        }
+        case 'resend-verification': {
+            $email=mb_strtolower(trim((string)($data['email']??'')),'UTF-8');
+            $ip=(string)($_SERVER['REMOTE_ADDR']??'unknown');
+            $limited=rate_limited('verification-resend-email',$email.'|'.$ip,5,900) || rate_limited('verification-resend-ip',$ip,30,900);
+            $result=['ok'=>true,'message'=>'If this account needs verification, a fresh link is ready or has been sent.'];
+            if($limited || !filter_var($email,FILTER_VALIDATE_EMAIL)) json_response($result);
+            $stmt=db()->prepare('SELECT user_id,email,email_verified_at FROM users WHERE email_normalized=? AND account_status=? LIMIT 1');
+            $stmt->execute([$email,'active']); $row=$stmt->fetch();
+            if($row && !$row['email_verified_at']) {
+                $pdo=db(); $pdo->beginTransaction();
+                $pdo->prepare('UPDATE email_verification_tokens SET used_at=UTC_TIMESTAMP() WHERE user_id=? AND used_at IS NULL')->execute([$row['user_id']]);
+                $token=bin2hex(random_bytes(32));
+                $pdo->prepare('INSERT INTO email_verification_tokens (user_id,token_hash,expires_at) VALUES (?,?,DATE_ADD(UTC_TIMESTAMP(),INTERVAL 30 MINUTE))')->execute([$row['user_id'],hash('sha256',$token)]);
+                $pdo->commit();
+                $url=$config['app_url'].'/verify.html#token='.rawurlencode($token);
+                if($config['dev_show_tokens'] && $config['app_env']==='development') {
+                    $result['message']='Open this local link to verify your account.';
+                    $result['development_verification_link']=$url;
+                } else send_token_email($row['email'],'Verify your KeyNest account',$url);
+                event_log((int)$row['user_id'],'verification_link_resent');
+            }
+            json_response($result);
         }
         case 'login': {
             $email = mb_strtolower(trim((string)($data['email'] ?? '')), 'UTF-8'); $password=(string)($data['password'] ?? '');

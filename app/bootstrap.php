@@ -142,9 +142,135 @@ function require_admin(array $user): void
     if ($user['role'] !== 'admin') json_response(['ok' => false, 'error' => 'Not found.'], 404);
 }
 
+function smtp_write_all($socket, string $data): bool
+{
+    $offset = 0;
+    $length = strlen($data);
+    while ($offset < $length) {
+        $written = @fwrite($socket, substr($data, $offset));
+        if ($written === false || $written === 0) return false;
+        $offset += $written;
+    }
+    return true;
+}
+
+function smtp_read_response($socket, array $expectedCodes): bool
+{
+    $finalCode = null;
+    for ($lines = 0; $lines < 100; $lines++) {
+        $line = @fgets($socket, 516);
+        if ($line === false || !preg_match('/^(\d{3})([ -])/', $line, $match)) return false;
+        $finalCode = (int)$match[1];
+        if ($match[2] === ' ') {
+            $meta = stream_get_meta_data($socket);
+            return empty($meta['timed_out']) && in_array($finalCode, $expectedCodes, true);
+        }
+    }
+    return false;
+}
+
+function smtp_command($socket, string $command, array $expectedCodes): bool
+{
+    if (str_contains($command, "\r") || str_contains($command, "\n")) return false;
+    return smtp_write_all($socket, $command . "\r\n") && smtp_read_response($socket, $expectedCodes);
+}
+
 function send_token_email(string $email, string $subject, string $url): bool
 {
     global $config;
-    $headers = 'From: ' . $config['mail_from'] . "\r\n" . "Content-Type: text/plain; charset=UTF-8\r\n";
-    return @mail($email, $subject, "Use this one-time link within 30 minutes:\n\n" . $url . "\n", $headers);
+    if (!filter_var($email, FILTER_VALIDATE_EMAIL) || preg_match('/[\r\n]/', $subject . $url)) return false;
+    $body = "Use this one-time link within 30 minutes:\n\n" . $url . "\n";
+    $transport = strtolower((string)($config['mail_transport'] ?? 'smtp'));
+    $fromEmail = trim((string)($config['mail_from'] ?? ''));
+    if (!filter_var($fromEmail, FILTER_VALIDATE_EMAIL)) return false;
+
+    if ($transport === 'php_mail') {
+        $headers = 'From: ' . $fromEmail . "\r\nContent-Type: text/plain; charset=UTF-8\r\n";
+        return @mail($email, str_replace(["\r", "\n"], '', $subject), $body, $headers);
+    }
+    if ($transport !== 'smtp') return false;
+
+    $host = trim((string)($config['smtp_host'] ?? ''));
+    $port = (int)($config['smtp_port'] ?? 587);
+    $security = strtolower((string)($config['smtp_security'] ?? 'starttls'));
+    $useAuth = !empty($config['smtp_auth']);
+    $username = (string)($config['smtp_username'] ?? '');
+    $password = (string)($config['smtp_password'] ?? '');
+    $timeout = max(3, min(30, (int)($config['smtp_timeout'] ?? 15)));
+    if ($host === '' || preg_match('/[^a-zA-Z0-9.:-]/', $host) || $port < 1 || $port > 65535) return false;
+    if (!in_array($security, ['starttls', 'smtps', 'none'], true)) return false;
+    if ($security === 'none' && ($config['app_env'] !== 'development' || !in_array(strtolower($host), ['localhost', '127.0.0.1', '::1'], true))) return false;
+    if ($useAuth && ($username === '' || $password === '')) return false;
+
+    $stage = 'connect';
+    $socket = null;
+    try {
+        $tlsOptions = [
+            'verify_peer' => true,
+            'verify_peer_name' => true,
+            'allow_self_signed' => false,
+            'peer_name' => $host,
+            'SNI_enabled' => true,
+        ];
+        $context = stream_context_create(['ssl' => $tlsOptions]);
+        $socketHost = filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) ? '[' . $host . ']' : $host;
+        $scheme = $security === 'smtps' ? 'ssl://' : 'tcp://';
+        $socket = @stream_socket_client($scheme . $socketHost . ':' . $port, $errno, $errstr, $timeout, STREAM_CLIENT_CONNECT, $context);
+        if ($socket === false) throw new RuntimeException('connect');
+        stream_set_timeout($socket, $timeout);
+        if (!smtp_read_response($socket, [220])) throw new RuntimeException('greeting');
+
+        $clientName = (string)(parse_url((string)($config['app_url'] ?? ''), PHP_URL_HOST) ?: 'localhost');
+        if (!preg_match('/^[a-zA-Z0-9.-]+$/', $clientName)) $clientName = 'localhost';
+        $stage = 'ehlo';
+        if (!smtp_command($socket, 'EHLO ' . $clientName, [250])) throw new RuntimeException('ehlo');
+        if ($security === 'starttls') {
+            $stage = 'starttls';
+            if (!smtp_command($socket, 'STARTTLS', [220])) throw new RuntimeException('starttls');
+            $crypto = @stream_socket_enable_crypto($socket, true, STREAM_CRYPTO_METHOD_TLS_CLIENT);
+            if ($crypto !== true || !smtp_command($socket, 'EHLO ' . $clientName, [250])) throw new RuntimeException('tls');
+        }
+        if ($useAuth) {
+            $stage = 'auth';
+            $authMethod = strtoupper((string)($config['smtp_auth_method'] ?? 'LOGIN'));
+            if ($authMethod === 'PLAIN') {
+                if (!smtp_command($socket, 'AUTH PLAIN ' . base64_encode("\0" . $username . "\0" . $password), [235])) throw new RuntimeException('auth');
+            } elseif ($authMethod === 'LOGIN') {
+                if (!smtp_command($socket, 'AUTH LOGIN', [334]) || !smtp_command($socket, base64_encode($username), [334]) || !smtp_command($socket, base64_encode($password), [235])) throw new RuntimeException('auth');
+            } else {
+                throw new RuntimeException('auth');
+            }
+        }
+
+        $stage = 'envelope';
+        if (!smtp_command($socket, 'MAIL FROM:<' . $fromEmail . '>', [250]) || !smtp_command($socket, 'RCPT TO:<' . $email . '>', [250, 251]) || !smtp_command($socket, 'DATA', [354])) throw new RuntimeException('envelope');
+        $fromName = trim(str_replace(["\r", "\n"], '', (string)($config['mail_from_name'] ?? 'KeyNest')));
+        $fromName = function_exists('mb_encode_mimeheader') ? mb_encode_mimeheader($fromName, 'UTF-8') : $fromName;
+        $safeSubject = str_replace(["\r", "\n"], '', $subject);
+        $safeSubject = function_exists('mb_encode_mimeheader') ? mb_encode_mimeheader($safeSubject, 'UTF-8') : $safeSubject;
+        $messageIdHost = preg_replace('/[^a-zA-Z0-9.-]/', '', $host) ?: 'localhost';
+        $headers = [
+            'Date: ' . gmdate('D, d M Y H:i:s') . ' +0000',
+            'From: ' . ($fromName !== '' ? $fromName . ' ' : '') . '<' . $fromEmail . '>',
+            'To: <' . $email . '>',
+            'Subject: ' . $safeSubject,
+            'Message-ID: <' . bin2hex(random_bytes(16)) . '@' . $messageIdHost . '>',
+            'MIME-Version: 1.0',
+            'Content-Type: text/plain; charset=UTF-8',
+            'Content-Transfer-Encoding: 8bit',
+            'X-Mailer: KeyNest',
+        ];
+        $normalizedBody = str_replace(["\r\n", "\r"], "\n", $body);
+        $normalizedBody = preg_replace('/^\./m', '..', $normalizedBody) ?? $normalizedBody;
+        $payload = implode("\r\n", $headers) . "\r\n\r\n" . str_replace("\n", "\r\n", $normalizedBody) . "\r\n.\r\n";
+        $stage = 'message';
+        if (!smtp_write_all($socket, $payload) || !smtp_read_response($socket, [250])) throw new RuntimeException('message');
+        @smtp_write_all($socket, "QUIT\r\n");
+        return true;
+    } catch (Throwable $e) {
+        error_log('KeyNest SMTP delivery failed at stage ' . $stage . '.');
+        return false;
+    } finally {
+        if (is_resource($socket)) fclose($socket);
+    }
 }

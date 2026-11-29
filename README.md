@@ -33,15 +33,25 @@ KeyNest is a full-stack PHP/MySQL password vault for local XAMPP development. Th
 
    The virtual host snippet above is an optional production-style layout. Browser clipboard and Web Crypto features require a secure context, which modern browsers treat as secure on localhost.
 4. Start MySQL in the XAMPP Control Panel. Import `database/migrations/001_initial.sql` using phpMyAdmin or the MySQL command line. The migration creates the `keynest` database and tables.
-5. Copy `app/config/local.example.php` to `app/config/local.php`. Set database credentials and `app_url` if needed. With `app_env=development` and `dev_show_tokens=true`, verification/reset links are shown in the local UI and are not emailed. Turn that option off and configure mail delivery when testing real email flows.
+5. Copy `app/config/local.example.php` to `app/config/local.php`. Set database credentials and `app_url` if needed. For local development, keep `app_env=development` and `dev_show_tokens=true`; verification/reset links appear in the UI and are not emailed. To exercise email, set `dev_show_tokens` to `false` and configure SMTP below.
 6. Register an account. Follow the email verification link. If local mail is not configured, use the development link displayed after registration.
 7. To enable the admin page for a verified account, use phpMyAdmin locally and set that account's role: `UPDATE users SET role='admin' WHERE email_normalized='your-email@example.com';`. Sign out and back in to refresh the role.
 
 ## Configuration
 
-`app/config/local.php` is excluded from version control. Environment variables can also be set for `KEYNEST_ENV`, `KEYNEST_URL`, `KEYNEST_DB_HOST`, `KEYNEST_DB_PORT`, `KEYNEST_DB_NAME`, `KEYNEST_DB_USER`, `KEYNEST_DB_PASSWORD`, and `KEYNEST_MAIL_FROM`.
+`app/config/local.php` is excluded from version control. Environment variables can also be set for `KEYNEST_ENV`, `KEYNEST_URL`, `KEYNEST_DB_HOST`, `KEYNEST_DB_PORT`, `KEYNEST_DB_NAME`, `KEYNEST_DB_USER`, `KEYNEST_DB_PASSWORD`, `KEYNEST_MAIL_FROM`, `KEYNEST_MAIL_FROM_NAME`, `KEYNEST_MAIL_TRANSPORT`, `KEYNEST_SMTP_HOST`, `KEYNEST_SMTP_PORT`, `KEYNEST_SMTP_SECURITY`, `KEYNEST_SMTP_AUTH`, `KEYNEST_SMTP_AUTH_METHOD`, `KEYNEST_SMTP_USERNAME`, `KEYNEST_SMTP_PASSWORD`, and `KEYNEST_SMTP_TIMEOUT`.
 
-PHP `mail()` is used for verification, account reset, and new-device notices. Configure a local SMTP relay in XAMPP's PHP settings for delivery. Without it, keep `dev_show_tokens` enabled only on the localhost development instance.
+## SMTP email
+
+KeyNest sends verification, account-reset, and new-device notification email through the configured SMTP server. Set these values in `app/config/local.php`:
+
+- `mail_transport`: `smtp` (or `php_mail` for a previously configured PHP mail relay).
+- `mail_from` and `mail_from_name`: sender address and display name. The provider may require the sender address to match the authenticated account.
+- `smtp_host`, `smtp_port`, and `smtp_security`: provider hostname, port, and `starttls` (commonly port 587) or `smtps` (commonly port 465).
+- `smtp_auth`, `smtp_auth_method`, `smtp_username`, and `smtp_password`: SMTP authentication; `LOGIN` and `PLAIN` are supported. Use an app password or SMTP credential from your email provider, never your normal account password when the provider offers app passwords.
+- `smtp_timeout`: connection/read timeout in seconds (3–30).
+
+The SMTP client verifies TLS certificates and host names. Unencrypted `none` security is accepted only for a development SMTP service on localhost/loopback. Keep `app/config/local.php` private and never commit SMTP credentials. A failed verification email is reported after account creation so you can correct the settings and request another link.
 
 ## Browser dependencies
 
