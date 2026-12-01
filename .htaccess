@@ -1,9 +1,9 @@
 Options -Indexes
 RewriteEngine On
-RewriteRule ^(?:\.git|app|database|storage|scripts|docs)(?:/|$) - [F,L,NC]
+RewriteRule ^(?:\.git|app|database|storage|scripts|docs|vendor)(?:/|$) - [F,L,NC]
 RewriteRule ^public(?:/|$) - [L]
 RewriteRule ^$ public/ [L]
 RewriteRule ^(.+)$ public/$1 [L]
-<FilesMatch "^\.">
+<FilesMatch "^(\.|composer\.)">
   Require all denied
 </FilesMatch>

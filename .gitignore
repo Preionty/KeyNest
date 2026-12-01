@@ -1,5 +1,6 @@
 /app/config/local.php
 /storage/*
 !/storage/.gitkeep
+/vendor/
 .env
 *.log

@@ -1,0 +1,9 @@
+{
+    "name": "keynest/vault",
+    "description": "KeyNest Zero-Knowledge Password Manager SaaS Platform",
+    "type": "project",
+    "require": {
+        "php": ">=8.1",
+        "phpmailer/phpmailer": "^6.9"
+    }
+}
