@@ -29,7 +29,7 @@ final class Mailer
         if ($host === '' || $host === 'smtp.example.com') {
             return false;
         }
-        if ($useAuth && ($user === '' || $user === 'your-email@gmail.com' || $pass === '' || $pass === 'replace-with-provider-app-password' || $pass === 'your-16-char-app-password')) {
+        if ($useAuth && ($user === '' || $user === 'your-email@gmail.com' || $pass === '' || $pass === 'replace-with-provider-app-password' || $pass === 'your-16-char-app-password' || $pass === 'your-resend-api-key')) {
             return false;
         }
         return filter_var((string)($config['mail_from'] ?? ''), FILTER_VALIDATE_EMAIL) !== false;
@@ -155,7 +155,6 @@ final class Mailer
             return false;
         }
 
-        $debugLines = [];
         try {
             $mail = new PHPMailer(true);
             $mail->isSMTP();
@@ -179,13 +178,9 @@ final class Mailer
                 $mail->Password = $password;
             }
 
-            $mail->SMTPDebug = 2;
-            $mail->Debugoutput = static function (string $str) use (&$debugLines): void {
-                if (stripos($str, 'CLIENT -> SERVER: ') !== false && preg_match('/^[A-Za-z0-9+\/=]{16,}$/', trim(substr($str, stripos($str, 'CLIENT -> SERVER: ') + 18)))) {
-                    return; // Never record base64 auth credentials in logs
-                }
-                $debugLines[] = trim($str);
-            };
+            // SMTP debug transcripts can contain OTP message bodies and AUTH data.
+            // Keep protocol debugging disabled in normal application requests.
+            $mail->SMTPDebug = 0;
 
             $mail->setFrom($fromEmail, $fromName);
             $mail->addAddress($email);
@@ -203,22 +198,21 @@ final class Mailer
             $mail->send();
             return true;
         } catch (PHPMailerException $e) {
-            self::$lastError = $e->getMessage() ?: 'PHPMailer SMTP error.';
+            self::$lastError = 'SMTP delivery failed. Check the SMTP host, port, encryption, sender, and provider credentials.';
             if (function_exists('app_log')) {
                 app_log('ERROR', 'PHPMailer SMTP send failed', [
-                    'recipient' => $email,
                     'host' => $host,
                     'port' => $port,
                     'encryption' => $encryption,
-                    'error' => self::$lastError,
-                    'trace' => array_slice($debugLines, -8),
+                    'exception_type' => get_class($e),
+                    'exception_code' => (string)$e->getCode(),
                 ]);
             }
             return false;
         } catch (Throwable $e) {
-            self::$lastError = $e->getMessage();
+            self::$lastError = 'SMTP delivery failed unexpectedly. Check the SMTP configuration and server logs.';
             if (function_exists('app_log')) {
-                app_log('ERROR', 'Unexpected mail failure', ['error' => $e->getMessage()]);
+                app_log('ERROR', 'Unexpected mail failure', ['exception_type' => get_class($e), 'exception_code' => (string)$e->getCode()]);
             }
             return false;
         }

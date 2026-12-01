@@ -62,19 +62,11 @@ Open `http://localhost/phpmyadmin` and import in order:
 2. `database/migrations/002_saas_upgrade.sql` (idempotent upgrade for existing `keynest` databases)
 
 ### 3. Configure `.env` for Real SMTP OTP Emails
-Copy `.env.example` to `.env` in `C:\xampp\htdocs\KeyNest\.env` and configure:
+Copy `.env.example` to `.env` in `C:\xampp\htdocs\KeyNest\.env`, then replace every sample credential and sender address with values from a mail provider you control. The checked-in example uses Resend SMTP. Its test sender is restricted to the Resend account owner; to send to arbitrary users, verify a domain in Resend and use a sender address on that domain.
+
+For a Gmail sender account, use these SMTP values instead:
 
 ```ini
-APP_ENV=development
-APP_DEBUG=true
-APP_URL=http://localhost/KeyNest
-
-DB_HOST=127.0.0.1
-DB_PORT=3306
-DB_NAME=keynest
-DB_USER=root
-DB_PASSWORD=
-
 SMTP_HOST=smtp.gmail.com
 SMTP_PORT=587
 SMTP_ENCRYPTION=tls
@@ -82,11 +74,13 @@ SMTP_USERNAME=your-email@gmail.com
 SMTP_PASSWORD=your-16-char-app-password
 SMTP_FROM_EMAIL=your-email@gmail.com
 SMTP_FROM_NAME=KeyNest Security
-DEV_SHOW_TOKENS=false
 ```
 
-- **Gmail note**: Enable 2-Step Verification on Google Account, generate a 16-character **App Password**, and paste it into `SMTP_PASSWORD`.
-- When `SMTP_PASSWORD` is left blank and `DEV_SHOW_TOKENS=true`, KeyNest displays the 6-digit OTP directly in the UI for offline local testing.
+- **Gmail note**: Use a Gmail account you control for both `SMTP_USERNAME` and `SMTP_FROM_EMAIL`. Enable 2-Step Verification and generate a Google App Password for `SMTP_PASSWORD`; do not use the account's normal password.
+- The address entered by a KeyNest user is only the recipient. Users do not need to provide their own SMTP credentials.
+- SMTP email delivery is mandatory for registration, email change, and password reset. OTP codes are never displayed in the UI.
+- A successful SMTP response means the provider accepted the message for delivery; it does not prove the message reached the inbox. Check the recipient inbox, spam folder, and provider delivery logs.
+- Start **MySQL** in the XAMPP Control Panel before using the app (or install it as a Windows service so it starts automatically with Windows).
 
 ### 4. Open KeyNest
 Visit **`http://localhost/KeyNest/`**.

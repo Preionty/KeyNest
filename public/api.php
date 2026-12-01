@@ -148,12 +148,6 @@ function complete_user_login(array $userRow, string $deviceLabel, string $authMe
     ];
 }
 
-function user_can_show_dev_tokens(array $config): bool
-{
-    return ($config['app_env'] ?? 'production') === 'development'
-        && (!empty($config['dev_show_tokens']) || !Mailer::isSmtpConfigured($config));
-}
-
 try {
     switch ($action) {
         case 'register': {
@@ -186,37 +180,30 @@ try {
                     $existing = $existingStmt->fetch();
                     if ($existing) {
                         if (!$existing['email_verified_at']) {
+                            $cooldown = otp_resend_cooldown('register_verify', $existing['email']);
+                            if ($cooldown > 0) {
+                                json_response(['ok' => false, 'error' => "A verification code was recently sent. Please wait {$cooldown} second(s) before requesting a new one."], 429);
+                            }
+                            if (!Mailer::isSmtpConfigured($config)) {
+                                json_response(['ok' => false, 'code' => 'email_delivery_failed', 'error' => 'Email delivery is not configured. Add a real SMTP credential and an authorized sender address to .env; sample placeholders cannot send mail.'], 503);
+                            }
                             $token = bin2hex(random_bytes(32));
                             $pdo->prepare('UPDATE email_verification_tokens SET used_at=UTC_TIMESTAMP() WHERE user_id=? AND used_at IS NULL')->execute([$existing['user_id']]);
                             $pdo->prepare('INSERT INTO email_verification_tokens (user_id,token_hash,expires_at) VALUES (?,?,DATE_ADD(UTC_TIMESTAMP(),INTERVAL 30 MINUTE))')
                                 ->execute([$existing['user_id'], hash('sha256', $token)]);
-                            $otp = create_otp_code((int)$existing['user_id'], 'register_verify', $existing['email'], (int)($config['otp_ttl_minutes'] ?? 15));
+                            $otpIssue = create_otp_code((int)$existing['user_id'], 'register_verify', $existing['email'], (int)($config['otp_ttl_minutes'] ?? 5));
+                            $otp = $otpIssue['code'];
                             $url = $config['app_url'] . '/verify.html#token=' . rawurlencode($token);
-                            if (user_can_show_dev_tokens($config) && !Mailer::isSmtpConfigured($config)) {
-                                json_response([
-                                    'ok' => true,
-                                    'verification_required' => true,
-                                    'email' => $existing['email'],
-                                    'message' => 'An unverified account exists. Enter the 6-digit code below or open the local verification link.',
-                                    'development_otp' => $otp,
-                                    'development_verification_link' => $url,
-                                ]);
-                            }
-                            if (!Mailer::sendOtp($config, $existing['email'], 'Your KeyNest verification code: ' . $otp, 'Verify your KeyNest account', $otp, 'Enter this 6-digit code in KeyNest to activate your account.', $url, 'Verify Email Address', (int)($config['otp_ttl_minutes'] ?? 15))) {
+                            $sent = Mailer::sendOtp($config, $existing['email'], 'Your KeyNest verification code', 'Verify your KeyNest account', $otp, 'Enter this 6-digit code in KeyNest to activate your account.', $url, 'Verify Email Address', (int)($config['otp_ttl_minutes'] ?? 5));
+                            if (!$sent) {
+                                finalize_otp_delivery($otpIssue, false);
                                 $smtpErr = Mailer::getLastError();
-                                if (user_can_show_dev_tokens($config)) {
-                                    json_response([
-                                        'ok' => true,
-                                        'verification_required' => true,
-                                        'email' => $existing['email'],
-                                        'message' => 'SMTP delivery failed (' . ($smtpErr ?: 'see storage/keynest_error.log') . '). Use this local development OTP.',
-                                        'development_otp' => $otp,
-                                        'development_verification_link' => $url,
-                                    ]);
-                                }
                                 json_response(['ok' => false, 'code' => 'email_delivery_failed', 'error' => is_dev_debug() ? ('SMTP delivery failed: ' . $smtpErr) : 'Could not send the verification email. Check SMTP settings.'], 503);
                             }
-                            json_response(['ok' => true, 'verification_required' => true, 'email' => $existing['email'], 'message' => 'A fresh 6-digit verification code was sent to your email.']);
+                            if (!finalize_otp_delivery($otpIssue, true)) {
+                                json_response(['ok' => false, 'code' => 'email_delivery_failed', 'error' => 'The email provider accepted the verification message, but KeyNest could not activate its code. Request a fresh code.'], 503);
+                            }
+                            json_response(['ok' => true, 'verification_required' => true, 'email' => $existing['email'], 'message' => 'The email provider accepted a fresh verification message for delivery. Check your inbox and spam folder.']);
                         }
                         if (($config['app_env'] ?? 'production') === 'development') {
                             json_response(['ok' => false, 'code' => 'account_exists', 'error' => 'An account with this email already exists. Sign in, or reset the account password if needed.'], 409);
@@ -228,48 +215,43 @@ try {
                 throw $e;
             }
 
-            $otp = create_otp_code($uid, 'register_verify', $email, (int)($config['otp_ttl_minutes'] ?? 15));
             $url = $config['app_url'] . '/verify.html#token=' . rawurlencode($token);
-            $result = [
-                'ok' => true,
-                'verification_required' => true,
-                'email' => $email,
-                'message' => 'Account created! Enter the 6-digit verification code sent to your email.',
-            ];
 
-            if (Mailer::isSmtpConfigured($config)) {
-                $sent = Mailer::sendOtp(
-                    $config,
-                    $email,
-                    'Your KeyNest verification code: ' . $otp,
-                    'Verify your KeyNest account',
-                    $otp,
-                    'Welcome to KeyNest. Enter this 6-digit verification code to verify your email address before signing in.',
-                    $url,
-                    'Verify Email Address',
-                    (int)($config['otp_ttl_minutes'] ?? 15)
-                );
-                if (!$sent) {
-                    $smtpErr = Mailer::getLastError();
-                    if (user_can_show_dev_tokens($config)) {
-                        $result['message'] = 'Account created. SMTP delivery failed (' . ($smtpErr ?: 'see storage/keynest_error.log') . '), so your local development OTP is shown below.';
-                        $result['development_otp'] = $otp;
-                        $result['development_verification_link'] = $url;
-                    } else {
-                        event_log($uid, 'registration_created');
-                        json_response(['ok' => false, 'code' => 'email_delivery_failed', 'error' => is_dev_debug() ? ('Your account was created, but SMTP failed: ' . $smtpErr) : 'Your account was created, but KeyNest could not send the verification email. Check SMTP settings.'], 503);
-                    }
-                }
-            } elseif (user_can_show_dev_tokens($config)) {
-                $result['message'] = 'Account created. Configure SMTP in .env for real emails, or use this local development OTP code.';
-                $result['development_otp'] = $otp;
-                $result['development_verification_link'] = $url;
-            } else {
-                json_response(['ok' => false, 'code' => 'email_delivery_failed', 'error' => 'SMTP is not configured. Configure SMTP_* settings in .env or app/config/local.php.'], 503);
+            if (!Mailer::isSmtpConfigured($config)) {
+                event_log($uid, 'registration_created');
+                json_response(['ok' => false, 'code' => 'email_delivery_failed', 'error' => 'Email delivery is not configured. Add a real SMTP credential and an authorized sender address to .env; sample placeholders cannot send mail.'], 503);
+            }
+
+            $otpIssue = create_otp_code($uid, 'register_verify', $email, (int)($config['otp_ttl_minutes'] ?? 5));
+            $otp = $otpIssue['code'];
+            $sent = Mailer::sendOtp(
+                $config,
+                $email,
+                'Your KeyNest verification code',
+                'Verify your KeyNest account',
+                $otp,
+                'Welcome to KeyNest. Enter this 6-digit verification code to verify your email address before signing in.',
+                $url,
+                'Verify Email Address',
+                (int)($config['otp_ttl_minutes'] ?? 5)
+            );
+            if (!$sent) {
+                finalize_otp_delivery($otpIssue, false);
+                $smtpErr = Mailer::getLastError();
+                event_log($uid, 'registration_created');
+                json_response(['ok' => false, 'code' => 'email_delivery_failed', 'error' => is_dev_debug() ? ('Your account was created, but SMTP failed: ' . $smtpErr) : 'Your account was created, but KeyNest could not send the verification email. Check SMTP settings or use the Resend verification OTP option.'], 503);
+            }
+            if (!finalize_otp_delivery($otpIssue, true)) {
+                json_response(['ok' => false, 'code' => 'email_delivery_failed', 'error' => 'The email provider accepted the verification message, but KeyNest could not activate its code. Request a fresh code.'], 503);
             }
 
             event_log($uid, 'registration_created');
-            json_response($result, 201);
+            json_response([
+                'ok' => true,
+                'verification_required' => true,
+                'email' => $email,
+                'message' => 'The email provider accepted a 6-digit verification message for delivery. Check your inbox and spam folder.',
+            ], 201);
         }
 
         case 'verify-email': {
@@ -333,6 +315,13 @@ try {
             $stmt->execute([$email, 'active']);
             $row = $stmt->fetch();
             if ($row && !$row['email_verified_at']) {
+                $cooldown = otp_resend_cooldown('register_verify', $row['email']);
+                if ($cooldown > 0) {
+                    json_response(['ok' => false, 'error' => "A verification code was recently sent. Please wait {$cooldown} second(s) before requesting a new one."], 429);
+                }
+                if (!Mailer::isSmtpConfigured($config)) {
+                    json_response(['ok' => false, 'code' => 'email_delivery_failed', 'error' => 'Email delivery is not configured. Add a real SMTP credential and an authorized sender address to .env; sample placeholders cannot send mail.'], 503);
+                }
                 $pdo = db();
                 $pdo->beginTransaction();
                 $pdo->prepare('UPDATE email_verification_tokens SET used_at=UTC_TIMESTAMP() WHERE user_id=? AND used_at IS NULL')->execute([$row['user_id']]);
@@ -340,26 +329,20 @@ try {
                 $pdo->prepare('INSERT INTO email_verification_tokens (user_id,token_hash,expires_at) VALUES (?,?,DATE_ADD(UTC_TIMESTAMP(),INTERVAL 30 MINUTE))')
                     ->execute([$row['user_id'], hash('sha256', $token)]);
                 $pdo->commit();
-                $otp = create_otp_code((int)$row['user_id'], 'register_verify', $row['email'], (int)($config['otp_ttl_minutes'] ?? 15));
+                $otpIssue = create_otp_code((int)$row['user_id'], 'register_verify', $row['email'], (int)($config['otp_ttl_minutes'] ?? 5));
+                $otp = $otpIssue['code'];
                 $url = $config['app_url'] . '/verify.html#token=' . rawurlencode($token);
 
-                if (Mailer::isSmtpConfigured($config)) {
-                    $sent = Mailer::sendOtp($config, $row['email'], 'Your KeyNest verification code: ' . $otp, 'Verify your KeyNest account', $otp, 'Enter this fresh 6-digit verification code to verify your email address.', $url, 'Verify Email Address', (int)($config['otp_ttl_minutes'] ?? 15));
-                    if (!$sent) {
-                        $smtpErr = Mailer::getLastError();
-                        if (user_can_show_dev_tokens($config)) {
-                            $result['message'] = 'SMTP delivery failed (' . ($smtpErr ?: 'see storage/keynest_error.log') . '). Use this local development OTP.';
-                            $result['development_otp'] = $otp;
-                            $result['development_verification_link'] = $url;
-                        } else {
-                            json_response(['ok' => false, 'code' => 'email_delivery_failed', 'error' => is_dev_debug() ? ('SMTP delivery failed: ' . $smtpErr) : 'KeyNest could not send the verification email. Check SMTP settings.'], 503);
-                        }
-                    }
-                } elseif (user_can_show_dev_tokens($config)) {
-                    $result['message'] = 'Use this local development OTP code or link to verify your account.';
-                    $result['development_otp'] = $otp;
-                    $result['development_verification_link'] = $url;
+                $sent = Mailer::sendOtp($config, $row['email'], 'Your KeyNest verification code', 'Verify your KeyNest account', $otp, 'Enter this fresh 6-digit verification code to verify your email address.', $url, 'Verify Email Address', (int)($config['otp_ttl_minutes'] ?? 5));
+                if (!$sent) {
+                    finalize_otp_delivery($otpIssue, false);
+                    $smtpErr = Mailer::getLastError();
+                    json_response(['ok' => false, 'code' => 'email_delivery_failed', 'error' => is_dev_debug() ? ('SMTP delivery failed: ' . $smtpErr) : 'KeyNest could not send the verification email. Check SMTP settings.'], 503);
                 }
+                if (!finalize_otp_delivery($otpIssue, true)) {
+                    json_response(['ok' => false, 'code' => 'email_delivery_failed', 'error' => 'The email provider accepted the verification message, but KeyNest could not activate its code. Request a fresh code.'], 503);
+                }
+                $result['message'] = 'The email provider accepted a fresh verification message for delivery. Check your inbox and spam folder.';
                 event_log((int)$row['user_id'], 'verification_link_resent');
             }
             json_response($result);
@@ -590,7 +573,7 @@ try {
             $email = mb_strtolower(trim((string)($data['email'] ?? '')), 'UTF-8');
             $ip = (string)($_SERVER['REMOTE_ADDR'] ?? 'unknown');
             $limited = check_rate_limit('password-reset-email', $email . '|' . $ip) || check_rate_limit('password-reset-ip', $ip);
-            $result = ['ok' => true, 'message' => 'If this address belongs to an account, a 6-digit reset code and link have been sent.'];
+            $result = ['ok' => true, 'message' => 'If this address belongs to an account, KeyNest will request delivery of a reset code. Check your inbox and spam folder.'];
             if ($limited || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
                 json_response($result);
             }
@@ -601,28 +584,29 @@ try {
             $stmt->execute([$email]);
             $row = $stmt->fetch();
             if ($row) {
+                $cooldown = otp_resend_cooldown('password_reset', $row['email']);
+                if ($cooldown > 0) {
+                    json_response(['ok' => false, 'error' => "A reset code was recently sent. Please wait {$cooldown} second(s) before requesting a new one."], 429);
+                }
+                if (!Mailer::isSmtpConfigured($config)) {
+                    json_response(['ok' => false, 'code' => 'email_delivery_failed', 'error' => 'Email delivery is not configured. Add a real SMTP credential and an authorized sender address to .env; sample placeholders cannot send mail.'], 503);
+                }
                 $token = bin2hex(random_bytes(32));
                 db()->prepare('UPDATE account_reset_tokens SET used_at=UTC_TIMESTAMP() WHERE user_id=? AND used_at IS NULL')->execute([$row['user_id']]);
                 db()->prepare('INSERT INTO account_reset_tokens (user_id,token_hash,expires_at) VALUES (?,?,DATE_ADD(UTC_TIMESTAMP(),INTERVAL 30 MINUTE))')
                     ->execute([$row['user_id'], hash('sha256', $token)]);
-                $otp = create_otp_code((int)$row['user_id'], 'password_reset', $row['email'], (int)($config['otp_ttl_minutes'] ?? 15));
+                $otpIssue = create_otp_code((int)$row['user_id'], 'password_reset', $row['email'], (int)($config['otp_ttl_minutes'] ?? 5));
+                $otp = $otpIssue['code'];
                 $url = $config['app_url'] . '/reset.html#token=' . rawurlencode($token);
 
-                if (Mailer::isSmtpConfigured($config)) {
-                    $sent = Mailer::sendOtp($config, $row['email'], 'KeyNest password reset code: ' . $otp, 'Reset your KeyNest account password', $otp, 'Use this 6-digit code to reset your Account password. Remember: your vault Master Password cannot be reset here.', $url, 'Reset Account Password', (int)($config['otp_ttl_minutes'] ?? 15));
-                    if (!$sent) {
-                        $smtpErr = Mailer::getLastError();
-                        if (user_can_show_dev_tokens($config)) {
-                            $result['message'] = 'SMTP delivery failed (' . ($smtpErr ?: 'see storage/keynest_error.log') . '). Use this local development OTP.';
-                            $result['development_otp'] = $otp;
-                            $result['development_reset_link'] = $url;
-                        } else {
-                            json_response(['ok' => false, 'code' => 'email_delivery_failed', 'error' => is_dev_debug() ? ('SMTP delivery failed: ' . $smtpErr) : 'KeyNest could not send the reset email. Check SMTP settings.'], 503);
-                        }
-                    }
-                } elseif (user_can_show_dev_tokens($config)) {
-                    $result['development_otp'] = $otp;
-                    $result['development_reset_link'] = $url;
+                $sent = Mailer::sendOtp($config, $row['email'], 'KeyNest account password reset code', 'Reset your KeyNest account password', $otp, 'Use this 6-digit code to reset your Account password. Remember: your vault Master Password cannot be reset here.', $url, 'Reset Account Password', (int)($config['otp_ttl_minutes'] ?? 5));
+                if (!$sent) {
+                    finalize_otp_delivery($otpIssue, false);
+                    $smtpErr = Mailer::getLastError();
+                    json_response(['ok' => false, 'code' => 'email_delivery_failed', 'error' => is_dev_debug() ? ('SMTP delivery failed: ' . $smtpErr) : 'KeyNest could not send the reset email. Check SMTP settings.'], 503);
+                }
+                if (!finalize_otp_delivery($otpIssue, true)) {
+                    json_response(['ok' => false, 'code' => 'email_delivery_failed', 'error' => 'The email provider accepted the reset message, but KeyNest could not activate its code. Request a fresh code.'], 503);
                 }
                 event_log((int)$row['user_id'], 'password_reset_requested');
             }
@@ -1169,22 +1153,20 @@ try {
                 json_response(['ok' => false, 'error' => 'That email address is already registered to another account.'], 409);
             }
 
-            $otp = create_otp_code($userId, 'email_change', $newEmail, (int)($config['otp_ttl_minutes'] ?? 15));
-            $res = ['ok' => true, 'message' => 'A 6-digit verification code was sent to ' . $newEmail . '.'];
-            if (Mailer::isSmtpConfigured($config)) {
-                $sent = Mailer::sendOtp($config, $newEmail, 'Confirm your new KeyNest email: ' . $otp, 'Confirm email address change', $otp, 'Enter this 6-digit code in KeyNest to verify your new email address.', null, null, (int)($config['otp_ttl_minutes'] ?? 15));
-                if (!$sent) {
-                    $smtpErr = Mailer::getLastError();
-                    if (user_can_show_dev_tokens($config)) {
-                        $res['development_otp'] = $otp;
-                        $res['message'] = 'SMTP delivery failed (' . ($smtpErr ?: 'see storage/keynest_error.log') . '). Enter this development OTP code to confirm.';
-                    } else {
-                        json_response(['ok' => false, 'error' => is_dev_debug() ? ('SMTP delivery failed: ' . $smtpErr) : 'Could not send verification code to the new email address.'], 503);
-                    }
-                }
-            } elseif (user_can_show_dev_tokens($config)) {
-                $res['development_otp'] = $otp;
-                $res['message'] = 'Local development mode: use this OTP code to confirm your email change.';
+            if (!Mailer::isSmtpConfigured($config)) {
+                json_response(['ok' => false, 'code' => 'email_delivery_failed', 'error' => 'Email delivery is not configured. Add a real SMTP credential and an authorized sender address to .env; sample placeholders cannot send mail.'], 503);
+            }
+            $otpIssue = create_otp_code($userId, 'email_change', $newEmail, (int)($config['otp_ttl_minutes'] ?? 5));
+            $otp = $otpIssue['code'];
+            $res = ['ok' => true, 'message' => 'The email provider accepted a verification message for delivery to ' . $newEmail . '. Check the inbox and spam folder.'];
+            $sent = Mailer::sendOtp($config, $newEmail, 'Confirm your new KeyNest email address', 'Confirm email address change', $otp, 'Enter this 6-digit code in KeyNest to verify your new email address.', null, null, (int)($config['otp_ttl_minutes'] ?? 5));
+            if (!$sent) {
+                finalize_otp_delivery($otpIssue, false);
+                $smtpErr = Mailer::getLastError();
+                json_response(['ok' => false, 'error' => is_dev_debug() ? ('SMTP delivery failed: ' . $smtpErr) : 'Could not send verification code to the new email address.'], 503);
+            }
+            if (!finalize_otp_delivery($otpIssue, true)) {
+                json_response(['ok' => false, 'code' => 'email_delivery_failed', 'error' => 'The email provider accepted the message, but KeyNest could not activate its code. Request a fresh code.'], 503);
             }
             event_log($userId, 'email_change_requested', ['new_email' => $newEmailNorm]);
             json_response($res);
@@ -1443,21 +1425,17 @@ try {
     app_log('ERROR', 'Database exception in [' . $action . ']', [
         'sqlstate' => $code,
         'driver_code' => $driverCode,
-        'message' => $e->getMessage(),
         'file' => basename($e->getFile()) . ':' . $e->getLine(),
     ]);
-    if (is_dev_debug()) {
-        $hint = '';
-        if ($driverCode === 2002 || $driverCode === 2003 || str_contains($e->getMessage(), '2002')) {
-            $hint = ' Start MySQL in XAMPP Control Panel.';
-        } elseif ($driverCode === 1049) {
-            $hint = ' Create/import the `keynest` database from database/migrations/001_initial.sql and 002_saas_upgrade.sql.';
-        } elseif ($driverCode === 1146 || $driverCode === 1054) {
-            $hint = ' Run database/migrations/002_saas_upgrade.sql in phpMyAdmin.';
-        }
-        json_response(['ok' => false, 'error' => 'Database error (' . $code . '): ' . $e->getMessage() . $hint], 500);
+    $message = 'Database service error. Please try again shortly.';
+    if ($driverCode === 2002 || $driverCode === 2003) {
+        $message = 'KeyNest cannot reach MySQL. Start MySQL in XAMPP and confirm DB_HOST and DB_PORT in .env.';
+    } elseif ($driverCode === 1049) {
+        $message = 'The configured KeyNest database was not found. Confirm DB_NAME in .env.';
+    } elseif ($driverCode === 1146 || $driverCode === 1054) {
+        $message = 'A required KeyNest database field is missing. Check that the existing migrations have been applied.';
     }
-    json_response(['ok' => false, 'error' => 'Database service error. Please try again shortly.'], 500);
+    json_response(['ok' => false, 'error' => $message], 500);
 } catch (Throwable $e) {
     app_log('ERROR', 'Unhandled exception in [' . $action . ']', [
         'class' => get_class($e),

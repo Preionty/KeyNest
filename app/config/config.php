@@ -5,8 +5,14 @@ $projectRoot = dirname(__DIR__, 2);
 $envFile = $projectRoot . '/.env';
 $fileEnv = [];
 
-if (is_file($envFile) && is_readable($envFile)) {
-    $lines = file($envFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
+if (is_file($envFile)) {
+    // On Windows, is_readable() can report false for an ACL-readable file.
+    // Attempt the read directly and fall back safely if PHP cannot open it.
+    $lines = @file($envFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+    if (!is_array($lines)) {
+        error_log('KeyNest configuration: project .env file could not be read.');
+        $lines = [];
+    }
     foreach ($lines as $line) {
         $trimmed = trim($line);
         if ($trimmed === '' || str_starts_with($trimmed, '#')) {
@@ -70,7 +76,7 @@ $defaults = [
     'session_idle_seconds' => 1800,
     'session_absolute_seconds' => 43200,
     'trusted_device_days' => 30,
-    'otp_ttl_minutes' => 15,
+    'otp_ttl_minutes' => 5,
     'mail_from' => $mailFrom,
     'mail_from_name' => $env(['SMTP_FROM_NAME', 'KEYNEST_MAIL_FROM_NAME'], 'KeyNest Security'),
     'mail_transport' => $env(['MAIL_TRANSPORT', 'KEYNEST_MAIL_TRANSPORT'], 'smtp'),
@@ -82,7 +88,6 @@ $defaults = [
     'smtp_username' => $smtpUsername,
     'smtp_password' => $smtpPassword,
     'smtp_timeout' => (int)$env(['SMTP_TIMEOUT', 'KEYNEST_SMTP_TIMEOUT'], '15'),
-    'dev_show_tokens' => $envBool(['DEV_SHOW_TOKENS', 'KEYNEST_DEV_SHOW_TOKENS'], $smtpPassword === ''),
 ];
 
 $localFile = __DIR__ . '/local.php';

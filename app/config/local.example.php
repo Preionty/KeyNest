@@ -25,7 +25,4 @@ return [
     'smtp_username' => getenv('KEYNEST_SMTP_USERNAME') ?: 'no-reply@example.com',
     'smtp_password' => getenv('KEYNEST_SMTP_PASSWORD') ?: '',
     'smtp_timeout' => 15,
-
-    // In local development, return OTP/links in the UI when SMTP credentials are not configured.
-    'dev_show_tokens' => true,
 ];

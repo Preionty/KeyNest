@@ -67,6 +67,7 @@ function db(): PDO
         PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
         PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
         PDO::ATTR_EMULATE_PREPARES => false,
+        PDO::ATTR_TIMEOUT => 5,
     ]);
     return $pdo;
 }
@@ -234,20 +235,60 @@ function rate_limited(string $scope, string $identity, int $limit, int $windowSe
     return record_rate_failure($scope, $identity, $limit, $windowSeconds);
 }
 
-function create_otp_code(?int $userId, string $purpose, string $targetEmail, int $ttlMinutes = 15): string
+function create_otp_code(?int $userId, string $purpose, string $targetEmail, int $ttlMinutes = 15): array
 {
     $normEmail = mb_strtolower(trim($targetEmail), 'UTF-8');
     $code = str_pad((string)random_int(0, 999999), 6, '0', STR_PAD_LEFT);
-    $hash = hash('sha256', $purpose . '|' . $normEmail . '|' . $code);
+    $hash = hash_hmac('sha256', $purpose . '|' . $normEmail . '|' . $code, app_secret());
     $pdo = db();
-    if ($userId !== null) {
-        $pdo->prepare('UPDATE email_otp_codes SET used_at=UTC_TIMESTAMP() WHERE user_id=? AND purpose=? AND used_at IS NULL')->execute([$userId, $purpose]);
-    } else {
-        $pdo->prepare('UPDATE email_otp_codes SET used_at=UTC_TIMESTAMP() WHERE target_email=? AND purpose=? AND used_at IS NULL')->execute([$normEmail, $purpose]);
-    }
-    $pdo->prepare('INSERT INTO email_otp_codes (user_id,purpose,target_email,code_hash,expires_at) VALUES (?,?,?,?,DATE_ADD(UTC_TIMESTAMP(),INTERVAL ? MINUTE))')
+    // Keep a new code pending (used_at is non-NULL) until SMTP accepts it.
+    // This preserves a previously delivered code if sending the replacement fails.
+    $pdo->prepare('INSERT INTO email_otp_codes (user_id,purpose,target_email,code_hash,expires_at,used_at) VALUES (?,?,?,?,DATE_ADD(UTC_TIMESTAMP(),INTERVAL ? MINUTE),UTC_TIMESTAMP())')
         ->execute([$userId, $purpose, $normEmail, $hash, $ttlMinutes]);
-    return $code;
+    return ['code' => $code, 'otp_id' => (int)$pdo->lastInsertId(), 'purpose' => $purpose, 'email' => $normEmail];
+}
+
+function finalize_otp_delivery(array $otp, bool $delivered): bool
+{
+    $otpId = (int)($otp['otp_id'] ?? 0);
+    $purpose = (string)($otp['purpose'] ?? '');
+    $email = mb_strtolower(trim((string)($otp['email'] ?? '')), 'UTF-8');
+    if ($otpId < 1 || $purpose === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        return false;
+    }
+    if (!$delivered) {
+        return true; // The pending row remains inactive; earlier delivered codes stay usable.
+    }
+
+    $pdo = db();
+    $pdo->beginTransaction();
+    try {
+        $pending = $pdo->prepare('SELECT otp_id FROM email_otp_codes WHERE otp_id=? AND purpose=? AND target_email=? AND used_at IS NOT NULL AND expires_at>UTC_TIMESTAMP() FOR UPDATE');
+        $pending->execute([$otpId, $purpose, $email]);
+        if (!$pending->fetchColumn()) {
+            $pdo->rollBack();
+            return false;
+        }
+        $pdo->prepare('UPDATE email_otp_codes SET used_at=UTC_TIMESTAMP() WHERE target_email=? AND purpose=? AND otp_id<>? AND used_at IS NULL')
+            ->execute([$email, $purpose, $otpId]);
+        $pdo->prepare('UPDATE email_otp_codes SET used_at=NULL,attempts=0 WHERE otp_id=? AND purpose=? AND target_email=?')
+            ->execute([$otpId, $purpose, $email]);
+        $pdo->commit();
+        return true;
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        throw $e;
+    }
+}
+
+function otp_resend_cooldown(string $purpose, string $targetEmail, int $seconds = 60): int
+{
+    $stmt = db()->prepare('SELECT TIMESTAMPDIFF(SECOND, created_at, CURRENT_TIMESTAMP()) FROM email_otp_codes WHERE target_email=? AND purpose=? AND used_at IS NULL AND attempts<max_attempts AND expires_at>UTC_TIMESTAMP() ORDER BY otp_id DESC LIMIT 1');
+    $stmt->execute([mb_strtolower(trim($targetEmail), 'UTF-8'), $purpose]);
+    $age = $stmt->fetchColumn();
+    return ($age === false || $age === null) ? 0 : max(0, $seconds - (int)$age);
 }
 
 function verify_otp_code(string $purpose, string $targetEmail, string $code): array
@@ -258,27 +299,35 @@ function verify_otp_code(string $purpose, string $targetEmail, string $code): ar
         return ['ok' => false, 'error' => 'Enter the 6-digit verification code.'];
     }
     $pdo = db();
-    $stmt = $pdo->prepare('SELECT otp_id,user_id,target_email,code_hash,attempts,max_attempts,expires_at FROM email_otp_codes WHERE target_email=? AND purpose=? AND used_at IS NULL ORDER BY otp_id DESC LIMIT 1');
+    $pdo->beginTransaction();
+    $stmt = $pdo->prepare('SELECT otp_id,user_id,target_email,code_hash,attempts,max_attempts,expires_at FROM email_otp_codes WHERE target_email=? AND purpose=? AND used_at IS NULL ORDER BY otp_id DESC LIMIT 1 FOR UPDATE');
     $stmt->execute([$normEmail, $purpose]);
     $row = $stmt->fetch();
     if (!$row) {
+        $pdo->rollBack();
         return ['ok' => false, 'error' => 'No active verification code was found. Request a new code.'];
     }
     if (strtotime($row['expires_at'] . ' UTC') <= time()) {
         $pdo->prepare('UPDATE email_otp_codes SET used_at=UTC_TIMESTAMP() WHERE otp_id=?')->execute([$row['otp_id']]);
+        $pdo->commit();
         return ['ok' => false, 'error' => 'This verification code has expired. Request a fresh one.'];
     }
     if ((int)$row['attempts'] >= (int)$row['max_attempts']) {
         $pdo->prepare('UPDATE email_otp_codes SET used_at=UTC_TIMESTAMP() WHERE otp_id=?')->execute([$row['otp_id']]);
+        $pdo->commit();
         return ['ok' => false, 'error' => 'Too many incorrect code attempts. Request a new code.'];
     }
-    $expectedHash = hash('sha256', $purpose . '|' . $normEmail . '|' . $cleanCode);
-    if (!hash_equals($row['code_hash'], $expectedHash)) {
+    $expectedHash = hash_hmac('sha256', $purpose . '|' . $normEmail . '|' . $cleanCode, app_secret());
+    // Accept an unexpired code generated before the HMAC upgrade, then consume it normally.
+    $legacyHash = hash('sha256', $purpose . '|' . $normEmail . '|' . $cleanCode);
+    if (!hash_equals($row['code_hash'], $expectedHash) && !hash_equals($row['code_hash'], $legacyHash)) {
         $pdo->prepare('UPDATE email_otp_codes SET attempts=attempts+1 WHERE otp_id=?')->execute([$row['otp_id']]);
         $remaining = max(0, (int)$row['max_attempts'] - ((int)$row['attempts'] + 1));
+        $pdo->commit();
         return ['ok' => false, 'error' => $remaining > 0 ? "Incorrect verification code. {$remaining} attempt(s) left." : 'Too many incorrect code attempts. Request a new code.'];
     }
     $pdo->prepare('UPDATE email_otp_codes SET used_at=UTC_TIMESTAMP() WHERE otp_id=?')->execute([$row['otp_id']]);
+    $pdo->commit();
     return ['ok' => true, 'otp' => $row];
 }
 

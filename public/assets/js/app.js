@@ -108,20 +108,9 @@
     }
   }
 
-  function authNotice(message, linkText, linkHref, devOtp) {
+  function authNotice(message) {
     const box = $('#auth-notice').empty().removeClass('hidden');
     $('<p>').text(message).appendTo(box);
-    if (devOtp) {
-      $('<div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:var(--paper);border:1px solid var(--line);font-family:monospace;font-weight:800;letter-spacing:4px">')
-        .text(`Dev OTP: ${devOtp}`)
-        .appendTo(box);
-    }
-    if (linkHref) {
-      try {
-        const target = new URL(linkHref, location.href);
-        if (target.origin === location.origin) $('<a>').attr('href', target.href).text(linkText || 'Open link').appendTo(box);
-      } catch (e) {}
-    }
   }
   function clearAuthNotice() { $('#auth-notice').empty().addClass('hidden'); }
 
@@ -460,7 +449,7 @@
       updateStrengthMeter('', '#reg-strength-bar', '#reg-strength-text');
       $('#verify-otp-form [name=email]').val(r.email || email);
       showAuth('verify');
-      authNotice(r.message, r.development_verification_link ? 'Or click verification link' : null, r.development_verification_link, r.development_otp);
+      authNotice(r.message);
     } catch (x) {
       if (x.status === 409 && x.responseJSON?.code === 'account_exists') {
         f.reset();
@@ -562,7 +551,7 @@
     if (!email) { authNotice('Enter your email address first.'); return; }
     try {
       const r = await api('resend-verification', { email });
-      authNotice(r.message, r.development_verification_link ? 'Open verification link' : null, r.development_verification_link, r.development_otp);
+      authNotice(r.message);
     } catch (x) {
       authNotice(errText(x));
     }
@@ -577,7 +566,7 @@
       const r = await api('forgot-account-password', { email });
       $('#reset-otp-form [name=email]').val(email);
       showAuth('reset');
-      authNotice(r.message, r.development_reset_link ? 'Or open reset page' : null, r.development_reset_link, r.development_otp);
+      authNotice(r.message);
     } catch (x) {
       authNotice(errText(x));
     }
@@ -1666,7 +1655,6 @@
             <button class="button secondary" type="submit">Send verification OTP</button>
           </form>
           <form id="email-change-confirm-form" class="hidden" style="margin-top:14px">
-            <div id="email-change-dev-otp" class="auth-notice hidden" style="margin:0 0 12px"></div>
             <label>6-digit OTP sent to new email<input name="otp" inputmode="numeric" pattern="\\d{6}" maxlength="6" class="otp-input" required></label>
             <button class="button primary" type="submit">Confirm new email</button>
           </form>
@@ -1767,11 +1755,6 @@
         pendingNewEmail = this.new_email.value.trim();
         const r = await api('email-change-request', { new_email: pendingNewEmail, current_password: this.current_password.value });
         $('#email-change-confirm-form').removeClass('hidden');
-        if (r.development_otp) {
-          $('#email-change-dev-otp').removeClass('hidden').text(`Development OTP: ${r.development_otp}`);
-        } else {
-          $('#email-change-dev-otp').addClass('hidden');
-        }
         toast(r.message);
       } catch (x) { toast(errText(x)); }
     });
